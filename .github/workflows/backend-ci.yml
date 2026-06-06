@@ -1,0 +1,83 @@
+name: Backend CI
+
+# Runs the OCR test suites on every PR that touches the backend.
+# This is the fast feedback loop; deploys live in `deploy.yml`.
+
+on:
+  pull_request:
+    paths:
+      - "backend/**"
+      - ".github/workflows/backend-ci.yml"
+  push:
+    branches: [main]
+    paths:
+      - "backend/**"
+      - ".github/workflows/backend-ci.yml"
+
+jobs:
+  test:
+    name: pytest + smoke
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+
+    services:
+      postgres:
+        image: postgres:15-alpine
+        env:
+          POSTGRES_USER: dairy
+          POSTGRES_PASSWORD: dairy
+          POSTGRES_DB: dairy
+        ports:
+          - 5432:5432
+        # The test suites hit a real DB via SQLAlchemy. Wait for readiness.
+        options: >-
+          --health-cmd "pg_isready -U dairy"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    env:
+      DATABASE_URL: postgresql+psycopg://dairy:dairy@localhost:5432/dairy
+      JWT_SECRET_KEY: ci-test-secret-not-for-production
+      JWT_ALGORITHM: HS256
+      JWT_EXPIRE_MINUTES: "60"
+      CORS_ORIGINS: '["http://localhost:5173"]'
+      SEED_DEFAULT_OWNER: "true"
+      OCR_ENGINE: mock
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: backend/requirements.txt
+
+      - name: Install dependencies
+        run: |
+          pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run migrations
+        run: alembic upgrade head
+
+      # Textract tests use canned responses — no AWS required.
+      - name: Textract engine unit tests
+        run: python test_textract.py
+
+      # End-to-end OCR API tests against the mock engine.
+      - name: OCR endpoint tests
+        run: python test_ocr.py
+
+      - name: Import service tests
+        run: python test_import.py
+
+      - name: History tests
+        run: python test_history.py
+
+      - name: Smoke test
+        run: python smoke_test.py

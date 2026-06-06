@@ -1,0 +1,33 @@
+# Copy to terraform.tfvars and edit. Anything not set falls back to defaults.
+
+aws_region  = "us-east-1"
+project     = "dairy"
+environment = "prod"
+
+# --- Network ---------------------------------------------------------------
+# Set single_nat_gateway = true to save ~$33/month while testing.
+single_nat_gateway = false
+
+# --- Backend / ECS ---------------------------------------------------------
+desired_count = 2
+task_cpu      = 512
+task_memory   = 1024
+
+# Use 'mock' until you've verified Textract quotas/costs in your account.
+ocr_engine = "textract"
+
+# After first deploy, replace * with your CloudFront URL:
+#   cors_origins = "[\"https://d111111abcdef8.cloudfront.net\"]"
+cors_origins = "[\"*\"]"
+
+# --- Database --------------------------------------------------------------
+db_instance_class          = "db.t4g.micro" # bump to db.t4g.small+ for non-trivial load
+db_allocated_storage       = 20
+db_multi_az                = false           # set true for prod HA
+db_backup_retention_period = 7
+db_deletion_protection     = true
+
+# --- TLS (fill these in once you have ACM certs) ---------------------------
+# alb_acm_certificate_arn        = "arn:aws:acm:us-east-1:123456789012:certificate/..."
+# cloudfront_acm_certificate_arn = "arn:aws:acm:us-east-1:123456789012:certificate/..."  # MUST be us-east-1
+# cloudfront_aliases             = ["app.example.com"]

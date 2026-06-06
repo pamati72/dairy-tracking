@@ -1,0 +1,244 @@
+name: Deploy
+
+# Triggers:
+#   - push to main         → deploy whatever changed
+#   - manual dispatch      → choose what to deploy
+#
+# AWS auth uses OIDC (no long-lived access keys). Set the role ARN in the
+# repo Settings → Secrets and variables → Actions → Variables as
+# AWS_DEPLOY_ROLE_ARN. The role's trust policy must allow this repo.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      deploy_backend:
+        description: "Deploy backend"
+        type: boolean
+        default: true
+      deploy_frontend:
+        description: "Deploy frontend"
+        type: boolean
+        default: true
+
+# Cancel in-flight deploys when a newer commit lands. The new run rebuilds
+# from a fresh tree anyway.
+concurrency:
+  group: deploy-${{ github.ref }}
+  cancel-in-progress: false # don't cancel — partial deploys leave bad state
+
+permissions:
+  id-token: write # required for OIDC
+  contents: read
+
+env:
+  AWS_REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
+  ECR_REPOSITORY: ${{ vars.ECR_REPOSITORY || 'dairy-prod-backend' }}
+  ECS_CLUSTER: ${{ vars.ECS_CLUSTER || 'dairy-prod-cluster' }}
+  ECS_SERVICE: ${{ vars.ECS_SERVICE || 'dairy-prod-backend' }}
+  ECS_TASK_FAMILY: ${{ vars.ECS_TASK_FAMILY || 'dairy-prod-backend' }}
+  ECS_CONTAINER_NAME: backend
+  S3_FRONTEND_BUCKET: ${{ vars.S3_FRONTEND_BUCKET }}
+  CLOUDFRONT_DISTRIBUTION_ID: ${{ vars.CLOUDFRONT_DISTRIBUTION_ID }}
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Decide what to deploy. On a push, look at changed paths. On manual dispatch,
+  # use the inputs. This is centralized so both jobs read the same flags.
+  # ---------------------------------------------------------------------------
+  plan:
+    name: Decide what to deploy
+    runs-on: ubuntu-latest
+    outputs:
+      deploy_backend: ${{ steps.flags.outputs.backend }}
+      deploy_frontend: ${{ steps.flags.outputs.frontend }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2 # need the previous commit to diff against
+
+      - id: flags
+        name: Compute flags
+        run: |
+          set -euo pipefail
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            echo "backend=${{ inputs.deploy_backend }}" >> "$GITHUB_OUTPUT"
+            echo "frontend=${{ inputs.deploy_frontend }}" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # Push event: diff against the previous commit.
+          changed=$(git diff --name-only HEAD^ HEAD || true)
+          backend=false
+          frontend=false
+          if echo "$changed" | grep -qE '^backend/'; then backend=true; fi
+          if echo "$changed" | grep -qE '^frontend/'; then frontend=true; fi
+          # Always redeploy both if infra or workflow itself changed
+          if echo "$changed" | grep -qE '^(infra/|\.github/workflows/deploy\.yml)'; then
+            backend=true; frontend=true
+          fi
+          echo "backend=$backend" >> "$GITHUB_OUTPUT"
+          echo "frontend=$frontend" >> "$GITHUB_OUTPUT"
+          echo "Changed files:"
+          echo "$changed"
+          echo "→ backend=$backend, frontend=$frontend"
+
+  # ---------------------------------------------------------------------------
+  # Backend: build → push to ECR → update ECS service
+  # ---------------------------------------------------------------------------
+  backend:
+    name: Backend → ECS
+    needs: plan
+    if: needs.plan.outputs.deploy_backend == 'true'
+    runs-on: ubuntu-latest
+    environment: production # tie to env-level approvals if you want gating
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Log in to ECR
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build & push backend image
+        id: build
+        env:
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+        run: |
+          set -euo pipefail
+          SHA="${GITHUB_SHA::12}"
+          IMAGE="$REGISTRY/$ECR_REPOSITORY:$SHA"
+          LATEST="$REGISTRY/$ECR_REPOSITORY:latest"
+          echo "Building $IMAGE"
+          docker build -t "$IMAGE" -t "$LATEST" ./backend
+          docker push "$IMAGE"
+          docker push "$LATEST"
+          echo "image=$IMAGE" >> "$GITHUB_OUTPUT"
+          echo "tag=$SHA" >> "$GITHUB_OUTPUT"
+
+      # Pull the current task definition, swap the image, register a new revision.
+      # We do it this way rather than via Terraform so deploys don't require a
+      # terraform apply on every commit.
+      - name: Render new task definition
+        id: taskdef
+        run: |
+          set -euo pipefail
+          aws ecs describe-task-definition \
+            --task-definition "$ECS_TASK_FAMILY" \
+            --query 'taskDefinition' \
+            > taskdef.json
+          # Strip fields the register API rejects when re-submitting
+          jq 'del(.taskDefinitionArn, .revision, .status, .requiresAttributes,
+                  .compatibilities, .registeredAt, .registeredBy)' \
+            taskdef.json > taskdef-clean.json
+          # Swap the image
+          jq --arg img "${{ steps.build.outputs.image }}" \
+             --arg cn "$ECS_CONTAINER_NAME" \
+             '.containerDefinitions = (.containerDefinitions | map(
+                if .name == $cn then .image = $img else . end))' \
+             taskdef-clean.json > taskdef-new.json
+          echo "path=taskdef-new.json" >> "$GITHUB_OUTPUT"
+
+      - name: Deploy to ECS (wait for stable)
+        uses: aws-actions/amazon-ecs-deploy-task-definition@v2
+        with:
+          task-definition: ${{ steps.taskdef.outputs.path }}
+          service: ${{ env.ECS_SERVICE }}
+          cluster: ${{ env.ECS_CLUSTER }}
+          wait-for-service-stability: true
+          # Generous because the container runs `alembic upgrade head` on boot
+          # before serving traffic; first deploy after a schema change is slow.
+          wait-for-minutes: 15
+
+      - name: Verify /health via ALB
+        run: |
+          set -euo pipefail
+          ALB=$(aws elbv2 describe-load-balancers \
+            --names "${ECS_CLUSTER%-cluster}-alb" \
+            --query 'LoadBalancers[0].DNSName' --output text)
+          echo "Probing http://$ALB/health"
+          for i in 1 2 3 4 5; do
+            if curl -fsS "http://$ALB/health" >/dev/null; then
+              echo "✓ healthy"
+              exit 0
+            fi
+            echo "  attempt $i failed, retrying…"
+            sleep 10
+          done
+          echo "✗ /health never returned 200"
+          exit 1
+
+  # ---------------------------------------------------------------------------
+  # Frontend: build SPA → sync to S3 → invalidate CloudFront
+  # ---------------------------------------------------------------------------
+  frontend:
+    name: Frontend → S3 + CloudFront
+    needs: plan
+    if: needs.plan.outputs.deploy_frontend == 'true'
+    runs-on: ubuntu-latest
+    environment: production
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install deps
+        working-directory: frontend
+        run: npm ci || npm install
+
+      - name: Build
+        working-directory: frontend
+        env:
+          # Same-origin API: CloudFront forwards /api/* to the ALB.
+          VITE_API_BASE: /api/v1
+        run: npm run build
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      # Two-phase sync to handle SPA cache correctness:
+      #   1. Upload hashed assets (long cache TTL) FIRST so old index.html can't
+      #      reference them while they're still missing.
+      #   2. Upload index.html LAST with no-cache so users pick up the new bundle.
+      - name: Sync hashed assets to S3 (long cache)
+        working-directory: frontend
+        run: |
+          aws s3 sync dist/ "s3://$S3_FRONTEND_BUCKET/" \
+            --delete \
+            --exclude "index.html" \
+            --exclude "*.html" \
+            --cache-control "public,max-age=31536000,immutable"
+
+      - name: Upload index.html (no cache)
+        working-directory: frontend
+        run: |
+          aws s3 cp dist/index.html "s3://$S3_FRONTEND_BUCKET/index.html" \
+            --cache-control "public,max-age=0,must-revalidate" \
+            --content-type "text/html"
+
+      - name: Invalidate CloudFront
+        run: |
+          INV_ID=$(aws cloudfront create-invalidation \
+            --distribution-id "$CLOUDFRONT_DISTRIBUTION_ID" \
+            --paths "/*" \
+            --query 'Invalidation.Id' --output text)
+          echo "Invalidation: $INV_ID"
+          aws cloudfront wait invalidation-completed \
+            --distribution-id "$CLOUDFRONT_DISTRIBUTION_ID" \
+            --id "$INV_ID"
+          echo "✓ invalidation complete"

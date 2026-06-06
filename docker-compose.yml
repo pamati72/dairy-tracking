@@ -1,0 +1,60 @@
+services:
+  db:
+    image: postgres:15-alpine
+    environment:
+      POSTGRES_USER: dairy
+      POSTGRES_PASSWORD: dairy
+      POSTGRES_DB: dairy
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U dairy"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  backend:
+    build: ./backend
+    environment:
+      DATABASE_URL: postgresql+psycopg://dairy:dairy@db:5432/dairy
+      JWT_SECRET_KEY: dev-secret-change-me-in-prod
+      JWT_ALGORITHM: HS256
+      JWT_EXPIRE_MINUTES: 1440
+      CORS_ORIGINS: '["http://localhost:5173"]'
+      SEED_DEFAULT_OWNER: "true"
+      OCR_ENGINE: mock
+      # AP workflow — local-disk storage, stdout-logged notifications
+      DOCUMENT_STORAGE_BACKEND: local
+      DOCUMENT_STORAGE_LOCAL_DIR: /tmp/dairy-documents
+      NOTIFICATION_BACKEND: stdout
+    ports:
+      - "8000:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+    volumes:
+      - ./backend:/app
+      - docs:/tmp/dairy-documents
+    command: >
+      sh -c "alembic upgrade head &&
+             python -m app.db.seed &&
+             uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload"
+
+  frontend:
+    build: ./frontend
+    environment:
+      VITE_API_BASE: http://localhost:8000/api/v1
+    ports:
+      - "5173:5173"
+    volumes:
+      - ./frontend:/app
+      - /app/node_modules
+    command: npm run dev -- --host 0.0.0.0
+    depends_on:
+      - backend
+
+volumes:
+  pgdata:
+  docs:
